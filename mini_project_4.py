@@ -3,15 +3,48 @@ from typing import Optional, TypedDict
 
 from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
-from pymilvus import Collection, utility
+from pymilvus import Collection, utility, connections
 
 import mini_project_1_3 as search_app
 
 
 load_dotenv()
 
+USE_LOCAL = os.getenv("USE_LOCAL", "true").lower() == "true"
+MILVUS_HOST = os.getenv("MILVUS_HOST", "localhost")
+MILVUS_PORT = os.getenv("MILVUS_PORT", "19530")
+
+# =========================
+# 1️⃣ Connect to Milvus
+# =========================
+COLLECTION_NAME = "pdf_semantic_search"
+connections.connect("default", host=MILVUS_HOST, port=MILVUS_PORT)
+
 
 TOP_K = int(os.getenv("TOP_K", "3"))
+
+# =========================
+# 2️⃣ Embedding Setup
+# =========================
+if USE_LOCAL:
+    import ollama
+
+    def embed_text(text):
+        response = ollama.embeddings(
+            model="nomic-embed-text",
+            prompt=text
+        )
+        return response["embedding"]
+else:
+    from openai import OpenAI
+    client = OpenAI()
+
+    def embed_text(text):
+        response = client.embeddings.create(
+            model="text-embedding-3-small",
+            input=text
+        )
+        return response.data[0].embedding
 
 
 def get_collection() -> Optional[Collection]:
@@ -68,7 +101,7 @@ def answer_with_llm(question: str, search_context: str) -> str:
     user_prompt = (
         f"Question:\n{question}\n\n"
         f"Context from Milvus semantic search:\n{search_context}\n\n"
-        "Answer in concise Bahasa Indonesia. "
+        "Answer in concise Bahasa Indonesia based on received context. "
         "If possible, mention the page number(s) referenced in context."
     )
 
@@ -97,7 +130,7 @@ def answer_with_llm(question: str, search_context: str) -> str:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            options={"temperature": 0.2},
+            options={"temperature": 0.8},
         )
         return response["message"]["content"]
 
@@ -106,11 +139,20 @@ def answer_with_llm(question: str, search_context: str) -> str:
     )
 
 
-def build_graph():
+def build_graph(query):
     """LangGraph pipeline: retrieve context from Milvus, then answer."""
+    collection = get_collection()
 
     def run_search(state: GraphState):
-        result = semantic_pdf_search(state["question"], top_k=state["top_k"])
+        results = search(collection, query)
+        print(f"semantic search {results} {query}")
+        result = ''
+        for hit in results:
+            print(f"Page: {hit.entity.get('page')}")
+            print(hit.entity.get("content")[:1000])
+            print("-" * 50)
+            result += f"Page: {hit.entity.get('page')}\n"
+            result += hit.entity.get("content")[:1000]
         return {"search_result": result}
 
     def run_answer(state: GraphState):
@@ -132,9 +174,33 @@ def build_graph():
     graph.add_edge("answer_node", END)
     return graph.compile()
 
+def search(collection, query, top_k=3):
+
+    query_vector = embed_text(query)
+
+    search_params = {
+        "metric_type": "L2",
+        "params": {"nprobe": 10},
+    }
+
+    results = collection.search(
+        data=[query_vector],
+        anns_field="embedding",
+        param=search_params,
+        limit=top_k,
+        output_fields=["page", "content"]
+    )
+
+    return results[0]
 
 def run_agent():
-    agent = build_graph()
+    collection = get_collection()
+    if collection is None:
+        print(
+            "Collection not found. Run mini_project_1_3.py first to index the PDF "
+            "and create the Milvus collection."
+        )
+        return
 
     print("LangGraph Milvus QA ready. Ask question (type 'exit' to quit).")
     while True:
@@ -145,15 +211,12 @@ def run_agent():
         if not user_input:
             continue
 
-        result = agent.invoke(
-            {
-                "question": user_input,
-                "top_k": TOP_K,
-                "search_result": "",
-                "answer": "",
-            }
-        )
-        print(f"\nAgent: {result['answer']}")
+        results = search(collection, user_input)
+        print("\nTop Results:\n")
+        for hit in results:
+            print(f"Page: {hit.entity.get('page')}")
+            print(hit.entity.get("content")[:500])
+            print("-" * 50)
 
 
 if __name__ == "__main__":
